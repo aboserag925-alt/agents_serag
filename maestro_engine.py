@@ -358,19 +358,30 @@ class MaestroOrchestrator:
                         return
 
                     # Gated by Sensitive Approval Mode!
-                    allowed, approval_id = security_gate.check_permission_and_gate(
+                    approved_grant_id = approval_id
+                    allowed, pending_approval_id = security_gate.check_permission_and_gate(
                         task_id=task_id,
                         action_type=sec_report.get("action_type", "EXECUTE"),
                         actor="SecurityAgent",
                         details={"prompt": task["description"], "risk": sec_report.get("risk_level")},
-                        approval_id=approval_id
+                        approval_id=approved_grant_id
                     )
-                    broadcast_event("TASK_BLOCKED_APPROVAL", {
-                        "task_id": task_id,
-                        "approval_id": approval_id,
-                        "reason": sec_report.get("reason")
-                    })
-                    return
+                    if not allowed:
+                        broadcast_event("TASK_BLOCKED_APPROVAL", {
+                            "task_id": task_id,
+                            "approval_id": pending_approval_id,
+                            "reason": sec_report.get("reason")
+                        })
+                        return
+
+                    # A matching one-time human grant has been consumed; carry its evidence forward.
+                    sec_report = {
+                        **sec_report,
+                        "approved": True,
+                        "status": "HUMAN_APPROVAL_GRANTED",
+                        "human_approval_id": approved_grant_id,
+                        "human_approval_consumed": True
+                    }
 
                 # 3. PLAN Phase
                 task_store.update_task(task_id, status="PLAN", steps_increment=1)
