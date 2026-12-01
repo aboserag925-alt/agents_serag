@@ -296,7 +296,8 @@ def liveness_probe():
 def readiness_probe():
     try:
         # Check SQLite DB connectivity
-        task_store.get_connection().execute("SELECT 1;").fetchone()
+        with task_store.get_connection() as conn:
+            conn.execute("SELECT 1;").fetchone()
         db_ready = True
     except Exception:
         db_ready = False
