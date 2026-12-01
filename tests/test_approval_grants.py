@@ -95,6 +95,20 @@ class ApprovalGrantTests(unittest.TestCase):
             approval_id, other["task_id"], "EXECUTE", self.details
         ))
 
+    def test_invalid_approval_decision_is_rejected(self):
+        approval_id = task_store.create_pending_approval(
+            task_id=self.task["task_id"],
+            action_type="EXECUTE",
+            description="Sensitive task",
+            risk_level="HIGH",
+            requested_by="test",
+            payload=self.details,
+        )
+        self.assertFalse(task_store.resolve_approval(
+            approval_id, "MAYBE", "test-reviewer"
+        ))
+        self.assertEqual(task_store.get_approval(approval_id)["status"], "PENDING")
+
     def test_other_action_type_cannot_use_approval(self):
         approval_id = self.create_approved_grant()
         self.assertFalse(task_store.consume_approval_grant(
