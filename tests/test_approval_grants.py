@@ -160,7 +160,11 @@ class ApprovalGrantTests(unittest.TestCase):
                     await asyncio.sleep(0.05)
                     final_task = task_store.get_task(task["task_id"])
                 approval = task_store.get_approval(approval_id)
-                self.assertEqual(final_task["status"], "COMPLETE")
+                self.assertEqual(
+                    final_task["status"],
+                    "COMPLETE",
+                    msg=f"task={final_task!r}; events={task_store.get_task_events(task['task_id'])!r}; approval={approval!r}",
+                )
                 self.assertIsNotNone(approval["consumed_at"])
                 self.assertEqual(len(task_store.list_pending_approvals("PENDING")), 0)
                 developer.assert_awaited_once()
