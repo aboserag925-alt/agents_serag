@@ -80,14 +80,42 @@ def is_sensitive_action(action_type: str, details: Optional[Dict[str, Any]] = No
 
     return False, "LOW", "عملية روتينية مسموح بها"
 
-def check_permission_and_gate(task_id: str, action_type: str, actor: str, details: Optional[Dict[str, Any]] = None) -> Tuple[bool, Optional[str]]:
+def check_permission_and_gate(
+    task_id: str,
+    action_type: str,
+    actor: str,
+    details: Optional[Dict[str, Any]] = None,
+    approval_id: Optional[str] = None
+) -> Tuple[bool, Optional[str]]:
     """
-    Gates an action: If sensitive, registers a pending approval and returns (False, approval_id).
-    If routine, logs and returns (True, None).
+    Gate a sensitive task. An approved grant is accepted only for the exact task,
+    action type, and canonical payload, and can be consumed once.
     """
     is_sensitive, risk_level, reason = is_sensitive_action(action_type, details)
+
+    if approval_id:
+        if is_sensitive and task_store.consume_approval_grant(
+            approval_id=approval_id,
+            task_id=task_id,
+            action_type=action_type,
+            payload=details
+        ):
+            return True, None
+
+        task_store.log_audit("APPROVAL_GRANT_REJECTED", actor, target=approval_id, details={
+            "task_id": task_id,
+            "action_type": action_type,
+            "reason": "approval grant mismatch, replay, or action no longer matches"
+        })
+        task_store.update_task(
+            task_id,
+            status="BLOCKED",
+            error_message="تم رفض استئناف المهمة لأن الموافقة لا تطابق الإجراء الحالي أو سبق استخدامها."
+        )
+        return False, approval_id
+
     if is_sensitive:
-        approval_id = task_store.create_pending_approval(
+        new_approval_id = task_store.create_pending_approval(
             task_id=task_id,
             action_type=action_type,
             description=reason,
@@ -95,10 +123,13 @@ def check_permission_and_gate(task_id: str, action_type: str, actor: str, detail
             requested_by=actor,
             payload=details
         )
-        task_store.update_task(task_id, status="BLOCKED", error_message=f"تتطلب المهمة موافقة حساسة: {reason} (معرّف الموافقة: {approval_id})")
-        return False, approval_id
+        task_store.update_task(
+            task_id,
+            status="BLOCKED",
+            error_message=f"تتطلب المهمة موافقة حساسة: {reason} (معرّف الموافقة: {new_approval_id})"
+        )
+        return False, new_approval_id
 
-    # Routine allowed
     task_store.log_audit(f"AUTO_ALLOWED_{action_type}", actor, target=task_id, details=details)
     return True, None
 
