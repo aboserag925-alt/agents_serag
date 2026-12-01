@@ -1,0 +1,143 @@
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+import security_gate
+import task_store
+
+
+class ApprovalGrantTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "approval-tests.db"
+        self.db_patch = patch.object(task_store, "DB_PATH", self.db_path)
+        self.db_patch.start()
+        task_store.init_db()
+        self.task = task_store.create_task(
+            description="Please run rm -rf /tmp/unsafe",
+            assigned_agent="maestro",
+        )
+        self.details = {
+            "prompt": "Please run rm -rf /tmp/unsafe",
+            "risk": "CRITICAL",
+        }
+
+    def tearDown(self):
+        self.db_patch.stop()
+        self.temp_dir.cleanup()
+
+    def create_approved_grant(self):
+        blocked, approval_id = security_gate.check_permission_and_gate(
+            task_id=self.task["task_id"],
+            action_type="EXECUTE",
+            actor="SecurityAgent",
+            details=self.details,
+        )
+        self.assertFalse(blocked)
+        self.assertTrue(approval_id)
+        self.assertTrue(task_store.resolve_approval(approval_id, "APPROVED", "test-reviewer"))
+        return approval_id
+
+    def test_matching_approval_is_consumed_once(self):
+        approval_id = self.create_approved_grant()
+
+        allowed, next_approval = security_gate.check_permission_and_gate(
+            task_id=self.task["task_id"],
+            action_type="EXECUTE",
+            actor="SecurityAgent",
+            details=self.details,
+            approval_id=approval_id,
+        )
+        self.assertTrue(allowed)
+        self.assertIsNone(next_approval)
+
+        replay_allowed, replay_id = security_gate.check_permission_and_gate(
+            task_id=self.task["task_id"],
+            action_type="EXECUTE",
+            actor="SecurityAgent",
+            details=self.details,
+            approval_id=approval_id,
+        )
+        self.assertFalse(replay_allowed)
+        self.assertEqual(replay_id, approval_id)
+
+    def test_changed_payload_cannot_use_approval(self):
+        approval_id = self.create_approved_grant()
+        changed = {"prompt": "Please run rm -rf /tmp/other", "risk": "CRITICAL"}
+
+        allowed, returned_id = security_gate.check_permission_and_gate(
+            task_id=self.task["task_id"],
+            action_type="EXECUTE",
+            actor="SecurityAgent",
+            details=changed,
+            approval_id=approval_id,
+        )
+        self.assertFalse(allowed)
+        self.assertEqual(returned_id, approval_id)
+
+        original_allowed = task_store.consume_approval_grant(
+            approval_id, self.task["task_id"], "EXECUTE", self.details
+        )
+        self.assertTrue(original_allowed)
+
+    def test_other_task_cannot_use_approval(self):
+        approval_id = self.create_approved_grant()
+        other = task_store.create_task(
+            description=self.task["description"],
+            assigned_agent="maestro",
+        )
+        self.assertFalse(task_store.consume_approval_grant(
+            approval_id, other["task_id"], "EXECUTE", self.details
+        ))
+
+    def test_other_action_type_cannot_use_approval(self):
+        approval_id = self.create_approved_grant()
+        self.assertFalse(task_store.consume_approval_grant(
+            approval_id, self.task["task_id"], "GIT_PUSH_PROD", self.details
+        ))
+
+    def test_concurrent_replay_consumes_exactly_once(self):
+        approval_id = self.create_approved_grant()
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            results = list(pool.map(
+                lambda _: task_store.consume_approval_grant(
+                    approval_id, self.task["task_id"], "EXECUTE", self.details
+                ),
+                range(20),
+            ))
+        self.assertEqual(sum(results), 1)
+
+    def test_existing_database_schema_is_migrated(self):
+        with task_store.get_connection() as conn:
+            conn.execute("DROP TABLE pending_approvals")
+            conn.execute("""
+                CREATE TABLE pending_approvals (
+                    approval_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    risk_level TEXT NOT NULL,
+                    payload TEXT DEFAULT '{}',
+                    status TEXT DEFAULT 'PENDING',
+                    requested_by TEXT NOT NULL,
+                    reviewed_by TEXT,
+                    reviewed_at REAL,
+                    rejection_reason TEXT,
+                    created_at REAL NOT NULL
+                )
+            """)
+            conn.commit()
+
+        task_store.init_db()
+        with task_store.get_connection() as conn:
+            columns = {row["name"] for row in conn.execute(
+                "PRAGMA table_info(pending_approvals)"
+            ).fetchall()}
+        self.assertIn("payload_hash", columns)
+        self.assertIn("consumed_at", columns)
+
+
+if __name__ == "__main__":
+    unittest.main()
