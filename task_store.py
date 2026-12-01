@@ -459,7 +459,6 @@ def create_pending_approval(
             cursor = conn.cursor()
             approval_id = f"appr_{uuid.uuid4().hex[:10]}"
             now = time.time()
-            cursor.execute("""
             serialized_payload = json.dumps(payload or {}, ensure_ascii=False)
             payload_hash = payload_fingerprint(payload)
             cursor.execute("""
