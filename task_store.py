@@ -496,6 +496,10 @@ def create_pending_approval(
             return approval_id
 
 def resolve_approval(approval_id: str, decision: str, reviewer: str, reason: Optional[str] = None) -> bool:
+    decision = decision.upper()
+    if decision not in ("APPROVED", "REJECTED"):
+        return False
+
     with _db_lock:
         with get_connection() as conn:
             cursor = conn.cursor()
