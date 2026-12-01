@@ -4,6 +4,7 @@ import time
 import uuid
 import sqlite3
 import threading
+import hashlib
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -129,9 +130,29 @@ def init_db():
                 reviewed_by TEXT,
                 reviewed_at REAL,
                 rejection_reason TEXT,
+                payload_hash TEXT,
+                consumed_at REAL,
                 created_at REAL NOT NULL
             );
             """)
+
+            # Backward-compatible schema migration for existing databases.
+            approval_columns = {
+                row["name"] for row in cursor.execute("PRAGMA table_info(pending_approvals)").fetchall()
+            }
+            if "payload_hash" not in approval_columns:
+                cursor.execute("ALTER TABLE pending_approvals ADD COLUMN payload_hash TEXT")
+            if "consumed_at" not in approval_columns:
+                cursor.execute("ALTER TABLE pending_approvals ADD COLUMN consumed_at REAL")
+
+            # Backfill fingerprints for existing approval records; this does not approve them.
+            for approval_row in cursor.execute(
+                "SELECT approval_id, payload FROM pending_approvals WHERE payload_hash IS NULL"
+            ).fetchall():
+                cursor.execute(
+                    "UPDATE pending_approvals SET payload_hash = ? WHERE approval_id = ?",
+                    (payload_fingerprint(json.loads(approval_row["payload"] or "{}")), approval_row["approval_id"])
+                )
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_approvals_status ON pending_approvals(status);")
 
             conn.commit()
@@ -419,6 +440,12 @@ def get_all_agent_states() -> List[Dict[str, Any]]:
 
 # --- Pending Approvals (Sensitive Approval Mode) ---
 
+def payload_fingerprint(payload: Optional[Dict[str, Any]]) -> str:
+    """Stable SHA-256 fingerprint for an approval payload."""
+    canonical = json.dumps(payload or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def create_pending_approval(
     task_id: str,
     action_type: str,
@@ -433,14 +460,16 @@ def create_pending_approval(
             approval_id = f"appr_{uuid.uuid4().hex[:10]}"
             now = time.time()
             cursor.execute("""
+            serialized_payload = json.dumps(payload or {}, ensure_ascii=False)
+            payload_hash = payload_fingerprint(payload)
+            cursor.execute("""
             INSERT INTO pending_approvals (
                 approval_id, task_id, action_type, description,
-                risk_level, payload, status, requested_by, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+                risk_level, payload, status, requested_by, payload_hash, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
             """, (
                 approval_id, task_id, action_type, description,
-                risk_level, json.dumps(payload or {}, ensure_ascii=False),
-                requested_by, now
+                risk_level, serialized_payload, requested_by, payload_hash, now
             ))
             conn.commit()
             log_audit("APPROVAL_REQUESTED", requested_by, target=task_id, details={
@@ -466,6 +495,54 @@ def resolve_approval(approval_id: str, decision: str, reviewer: str, reason: Opt
             if success:
                 log_audit(f"APPROVAL_{decision.upper()}", reviewer, target=approval_id, details={"reason": reason})
             return success
+
+def get_approval(approval_id: str) -> Optional[Dict[str, Any]]:
+    with _db_lock:
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM pending_approvals WHERE approval_id = ?",
+                (approval_id,)
+            ).fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            item["payload"] = json.loads(item["payload"] or "{}")
+            return item
+
+
+def consume_approval_grant(
+    approval_id: str,
+    task_id: str,
+    action_type: str,
+    payload: Optional[Dict[str, Any]]
+) -> bool:
+    """Atomically consume a matching, approved grant once; reject mismatches and replays."""
+    fingerprint = payload_fingerprint(payload)
+    now = time.time()
+    with _db_lock:
+        with get_connection() as conn:
+            cursor = conn.execute("""
+                UPDATE pending_approvals
+                SET consumed_at = ?
+                WHERE approval_id = ?
+                  AND task_id = ?
+                  AND action_type = ?
+                  AND payload_hash = ?
+                  AND status = 'APPROVED'
+                  AND consumed_at IS NULL
+            """, (now, approval_id, task_id, action_type, fingerprint))
+            conn.commit()
+            consumed = cursor.rowcount == 1
+    if consumed:
+        log_audit("APPROVAL_GRANT_CONSUMED", "SecurityGate", target=approval_id, details={
+            "task_id": task_id, "action_type": action_type, "payload_hash": fingerprint
+        })
+    else:
+        log_audit("APPROVAL_GRANT_REJECTED", "SecurityGate", target=approval_id, details={
+            "task_id": task_id, "action_type": action_type, "payload_hash": fingerprint
+        })
+    return consumed
+
 
 def list_pending_approvals(status: str = "PENDING") -> List[Dict[str, Any]]:
     with _db_lock:
