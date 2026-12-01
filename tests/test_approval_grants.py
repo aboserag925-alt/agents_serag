@@ -1,8 +1,11 @@
+import asyncio
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+from maestro_engine import DeveloperAgent, MaestroOrchestrator, TestAgent, UXAgent, VerifierAgent
 
 import security_gate
 import task_store
@@ -108,6 +111,58 @@ class ApprovalGrantTests(unittest.TestCase):
                 range(20),
             ))
         self.assertEqual(sum(results), 1)
+
+    def test_maestro_resume_consumes_grant_and_does_not_reblock(self):
+        async def scenario():
+            task = task_store.create_task(
+                description="Please run rm -rf /tmp/unsafe",
+                assigned_agent="maestro",
+            )
+
+            with patch.object(
+                DeveloperAgent, "execute",
+                new=AsyncMock(return_value={
+                    "agent": "developer", "status": "EXECUTED",
+                    "returncode": 0, "output": "mocked execution", "artifacts": []
+                })
+            ) as developer, patch.object(
+                UXAgent, "evaluate_ui",
+                new=AsyncMock(return_value={"agent": "ux", "status": "UX_NOT_EVALUATED"})
+            ), patch.object(
+                TestAgent, "run_tests",
+                new=AsyncMock(return_value={
+                    "agent": "test", "status": "TESTS_PASSED",
+                    "tests_run": 1, "returncode": 0, "failures": 0
+                })
+            ), patch.object(
+                VerifierAgent, "verify",
+                new=AsyncMock(return_value=(True, {
+                    "agent": "verifier", "verdict": "VERIFIED_SUCCESS", "evidence": {}
+                }))
+            ):
+                await MaestroOrchestrator.run_task_pipeline(task["task_id"])
+                self.assertEqual(task_store.get_task(task["task_id"])["status"], "BLOCKED")
+                pending = task_store.list_pending_approvals("PENDING")
+                self.assertEqual(len(pending), 1)
+                approval_id = pending[0]["approval_id"]
+
+                self.assertTrue(task_store.resolve_approval(
+                    approval_id, "APPROVED", "test-reviewer"
+                ))
+                resumed = await MaestroOrchestrator.resume_blocked_task(
+                    task["task_id"], approval_id, "APPROVED"
+                )
+                self.assertTrue(resumed)
+                await asyncio.sleep(0.1)
+
+                final_task = task_store.get_task(task["task_id"])
+                approval = task_store.get_approval(approval_id)
+                self.assertEqual(final_task["status"], "COMPLETE")
+                self.assertIsNotNone(approval["consumed_at"])
+                self.assertEqual(len(task_store.list_pending_approvals("PENDING")), 0)
+                developer.assert_awaited_once()
+
+        asyncio.run(scenario())
 
     def test_existing_database_schema_is_migrated(self):
         with task_store.get_connection() as conn:
