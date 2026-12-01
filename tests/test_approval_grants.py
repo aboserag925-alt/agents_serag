@@ -153,9 +153,12 @@ class ApprovalGrantTests(unittest.TestCase):
                     task["task_id"], approval_id, "APPROVED"
                 )
                 self.assertTrue(resumed)
-                await asyncio.sleep(0.1)
-
                 final_task = task_store.get_task(task["task_id"])
+                for _ in range(60):
+                    if final_task["status"] in ("COMPLETE", "FAILED", "BLOCKED", "CANCELLED"):
+                        break
+                    await asyncio.sleep(0.05)
+                    final_task = task_store.get_task(task["task_id"])
                 approval = task_store.get_approval(approval_id)
                 self.assertEqual(final_task["status"], "COMPLETE")
                 self.assertIsNotNone(approval["consumed_at"])
