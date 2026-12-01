@@ -36,11 +36,14 @@ class ApiAuthenticationGuardTests(unittest.TestCase):
                 checked += 1
                 args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
                 arg_names = {arg.arg for arg in args}
-                body_calls = {
-                    child.func.id
-                    for child in ast.walk(node)
-                    if isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
-                }
+                body_calls = set()
+                for child in ast.walk(node):
+                    if not isinstance(child, ast.Call):
+                        continue
+                    if isinstance(child.func, ast.Name):
+                        body_calls.add(child.func.id)
+                    elif isinstance(child.func, ast.Attribute):
+                        body_calls.add(child.func.attr)
                 self.assertIn(
                     "authorization",
                     arg_names,
