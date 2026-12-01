@@ -329,7 +329,7 @@ class MaestroOrchestrator:
         return task
 
     @classmethod
-    async def run_task_pipeline(cls, task_id: str):
+    async def run_task_pipeline(cls, task_id: str, approval_id: Optional[str] = None):
         async with _semaphore:
             task = task_store.get_task(task_id)
             if not task or task["status"] in ("COMPLETE", "COMPLETED", "CANCELLED", "BLOCKED"):
@@ -362,7 +362,8 @@ class MaestroOrchestrator:
                         task_id=task_id,
                         action_type=sec_report.get("action_type", "EXECUTE"),
                         actor="SecurityAgent",
-                        details={"prompt": task["description"], "risk": sec_report.get("risk_level")}
+                        details={"prompt": task["description"], "risk": sec_report.get("risk_level")},
+                        approval_id=approval_id
                     )
                     broadcast_event("TASK_BLOCKED_APPROVAL", {
                         "task_id": task_id,
@@ -446,12 +447,41 @@ class MaestroOrchestrator:
                     task_store.upsert_agent_state(ag, ag.capitalize() + " Agent", "idle")
 
     @classmethod
-    async def resume_blocked_task(cls, task_id: str, approval_id: str, decision: str):
-        """Called when a user approves or rejects a sensitive action."""
+    async def resume_blocked_task(cls, task_id: str, approval_id: str, decision: str) -> bool:
+        """Resume only from the exact approved record; the gate consumes its grant once."""
+        approval = task_store.get_approval(approval_id)
+        if not approval or approval.get("task_id") != task_id:
+            task_store.log_audit("APPROVAL_RESUME_REJECTED", "Maestro", target=approval_id, details={
+                "task_id": task_id, "reason": "approval not found or task mismatch"
+            })
+            return False
+
         if decision.upper() == "APPROVED":
-            task_store.update_task(task_id, status="RECEIVE", error_message=None)
+            if approval.get("status") != "APPROVED" or approval.get("consumed_at") is not None:
+                task_store.log_audit("APPROVAL_RESUME_REJECTED", "Maestro", target=approval_id, details={
+                    "task_id": task_id, "reason": "approval is not approved or already consumed"
+                })
+                return False
+
+            task = task_store.get_task(task_id)
+            if not task or task.get("status") != "BLOCKED":
+                task_store.log_audit("APPROVAL_RESUME_REJECTED", "Maestro", target=approval_id, details={
+                    "task_id": task_id, "reason": "task is not blocked"
+                })
+                return False
+
+            task_store.update_task(task_id, status="RECEIVE", error_message="")
             broadcast_event("TASK_UNBLOCKED", {"task_id": task_id, "approval_id": approval_id})
-            asyncio.create_task(cls.run_task_pipeline(task_id))
-        else:
-            task_store.update_task(task_id, status="CANCELLED", error_message=f"تم رفض الإذن الحساس من قبل المشرف (معرّف الموافقة: {approval_id})")
+            asyncio.create_task(cls.run_task_pipeline(task_id, approval_id=approval_id))
+            return True
+
+        if decision.upper() == "REJECTED" and approval.get("status") == "REJECTED":
+            task_store.update_task(
+                task_id,
+                status="CANCELLED",
+                error_message=f"تم رفض الإذن الحساس من قبل المشرف (معرّف الموافقة: {approval_id})"
+            )
             broadcast_event("TASK_CANCELLED", {"task_id": task_id, "approval_id": approval_id})
+            return True
+
+        return False
