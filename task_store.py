@@ -13,8 +13,24 @@ DB_PATH = BASE_DIR / "agents_hub.db"
 
 _db_lock = threading.RLock()
 
+
+class ClosingConnection(sqlite3.Connection):
+    """SQLite connection that commits/rolls back and always closes on context exit."""
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH), timeout=10.0, check_same_thread=False)
+    conn = sqlite3.connect(
+        str(DB_PATH),
+        timeout=10.0,
+        check_same_thread=False,
+        factory=ClosingConnection,
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
