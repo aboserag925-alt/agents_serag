@@ -422,11 +422,19 @@ async def api_resolve_approval(approval_id: str, req: ApprovalResolveRequest, au
     if not success:
         raise HTTPException(status_code=404, detail="طلب الموافقة غير موجود أو تمت معالجته بالفعل")
 
-    # Find associated task and notify Maestro
-    approvals = task_store.list_pending_approvals(decision)
-    target_appr = next((a for a in approvals if a["approval_id"] == approval_id), None)
-    if target_appr:
-        await maestro_engine.MaestroOrchestrator.resume_blocked_task(target_appr["task_id"], approval_id, decision)
+    # Resume only through the exact approval record; the workflow validates and consumes it once.
+    target_appr = task_store.get_approval(approval_id)
+    if not target_appr:
+        raise HTTPException(status_code=404, detail="طلب الموافقة غير موجود")
+
+    resumed = await maestro_engine.MaestroOrchestrator.resume_blocked_task(
+        target_appr["task_id"], approval_id, decision
+    )
+    if not resumed:
+        raise HTTPException(
+            status_code=409,
+            detail="تم تسجيل القرار، لكن تعذر استئناف المهمة لأن الموافقة غير مطابقة أو سبق استخدامها."
+        )
 
     return {"ok": True, "message": f"تم تسجيل القرار ({decision}) بنجاح"}
 
