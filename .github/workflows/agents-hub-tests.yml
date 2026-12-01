@@ -5,10 +5,12 @@ on:
     branches:
       - feature/autonomous-hub-security-real-tests
       - feat/agents-hub-hardening-2026-11-27
+      - feat/agents-hub-independent-console-orchestration
   pull_request:
     branches:
       - main
       - termux-upload
+      - feat/agents-hub-hardening-2026-11-27
 
 jobs:
   unittest:

@@ -29,6 +29,12 @@ LOGS_DIR = BASE_DIR / "logs"
 AGENTS_FILE = BASE_DIR / "agents.json"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
+def require_hub_auth(authorization: Optional[str]) -> None:
+    """Fail closed for every private API route."""
+    if not security_gate.verify_token(authorization):
+        raise HTTPException(status_code=401, detail="غير مصرح: مفتاح المصادقة غير صالح")
+
+
 # CORS Allowed Origins
 # Cross-origin access is opt-in. Never combine wildcard origins with credentials.
 allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "")
@@ -290,7 +296,8 @@ def liveness_probe():
 def readiness_probe():
     try:
         # Check SQLite DB connectivity
-        task_store.get_connection().execute("SELECT 1;").fetchone()
+        with task_store.get_connection() as conn:
+            conn.execute("SELECT 1;").fetchone()
         db_ready = True
     except Exception:
         db_ready = False
@@ -380,12 +387,16 @@ async def api_submit_task(req: TaskSubmitRequest, authorization: Optional[str] =
     return {"ok": True, "task": task}
 
 @app.get("/api/tasks")
-def api_list_tasks(status: Optional[str] = None, agent: Optional[str] = None, limit: int = 50, offset: int = 0):
+def api_list_tasks(status: Optional[str] = None, agent: Optional[str] = None, limit: int = 50, offset: int = 0, authorization: Optional[str] = Header(None)):
+    require_hub_auth(authorization)
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
     tasks = task_store.list_tasks(status=status, assigned_agent=agent, limit=limit, offset=offset)
     return {"ok": True, "count": len(tasks), "tasks": tasks}
 
 @app.get("/api/tasks/{task_id}")
-def api_get_task_detail(task_id: str):
+def api_get_task_detail(task_id: str, authorization: Optional[str] = Header(None)):
+    require_hub_auth(authorization)
     task = task_store.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
@@ -394,7 +405,8 @@ def api_get_task_detail(task_id: str):
     return {"ok": True, "task": task}
 
 @app.get("/api/approvals")
-def api_list_approvals(status: str = "PENDING"):
+def api_list_approvals(status: str = "PENDING", authorization: Optional[str] = Header(None)):
+    require_hub_auth(authorization)
     approvals = task_store.list_pending_approvals(status=status)
     return {"ok": True, "approvals": approvals}
 
@@ -411,21 +423,32 @@ async def api_resolve_approval(approval_id: str, req: ApprovalResolveRequest, au
     if not success:
         raise HTTPException(status_code=404, detail="طلب الموافقة غير موجود أو تمت معالجته بالفعل")
 
-    # Find associated task and notify Maestro
-    approvals = task_store.list_pending_approvals(decision)
-    target_appr = next((a for a in approvals if a["approval_id"] == approval_id), None)
-    if target_appr:
-        await maestro_engine.MaestroOrchestrator.resume_blocked_task(target_appr["task_id"], approval_id, decision)
+    # Resume only through the exact approval record; the workflow validates and consumes it once.
+    target_appr = task_store.get_approval(approval_id)
+    if not target_appr:
+        raise HTTPException(status_code=404, detail="طلب الموافقة غير موجود")
+
+    resumed = await maestro_engine.MaestroOrchestrator.resume_blocked_task(
+        target_appr["task_id"], approval_id, decision
+    )
+    if not resumed:
+        raise HTTPException(
+            status_code=409,
+            detail="تم تسجيل القرار، لكن تعذر استئناف المهمة لأن الموافقة غير مطابقة أو سبق استخدامها."
+        )
 
     return {"ok": True, "message": f"تم تسجيل القرار ({decision}) بنجاح"}
 
 @app.get("/api/audit")
-def api_get_audit_logs(limit: int = 100):
+def api_get_audit_logs(limit: int = 100, authorization: Optional[str] = Header(None)):
+    require_hub_auth(authorization)
+    limit = max(1, min(limit, 500))
     logs = task_store.list_audit_logs(limit=limit)
     return {"ok": True, "logs": logs}
 
 @app.get("/api/secrets/status")
-def api_secrets_status():
+def api_secrets_status(authorization: Optional[str] = Header(None)):
+    require_hub_auth(authorization)
     status = secrets_manager.get_secrets_status()
     return {"ok": True, "secrets_status": status}
 
@@ -471,7 +494,8 @@ class PromptRequest(BaseModel):
     prompt: str
 
 @app.get("/api/system/stats")
-def api_system_stats():
+def api_system_stats(authorization: Optional[str] = Header(None)):
+    require_hub_auth(authorization)
     agents = load_agents()
     running_count = 0
     for ag in agents:
@@ -487,7 +511,8 @@ def api_system_stats():
     return metrics
 
 @app.get("/api/agents")
-def api_get_agents():
+def api_get_agents(authorization: Optional[str] = Header(None)):
+    require_hub_auth(authorization)
     agents = load_agents()
     enriched = []
     for ag in agents:
@@ -609,7 +634,9 @@ def api_stop_agent(agent_id: str, authorization: Optional[str] = Header(None)):
         raise HTTPException(status_code=500, detail=f"حدث خطأ أثناء إيقاف العملية: {str(e)}")
 
 @app.get("/api/agents/{agent_id}/logs")
-def api_get_logs(agent_id: str, lines: int = 150):
+def api_get_logs(agent_id: str, lines: int = 150, authorization: Optional[str] = Header(None)):
+    require_hub_auth(authorization)
+    lines = max(1, min(lines, 1000))
     logfile = LOGS_DIR / f"{agent_id}.log"
     if not logfile.exists():
         return {
@@ -646,7 +673,8 @@ def api_clear_logs(agent_id: str, authorization: Optional[str] = Header(None)):
         raise HTTPException(status_code=500, detail=f"فشل مسح السجل: {str(e)}")
 
 @app.post("/api/agents/{agent_id}/prompt")
-async def api_send_prompt(agent_id: str, req: PromptRequest):
+async def api_send_prompt(agent_id: str, req: PromptRequest, authorization: Optional[str] = Header(None)):
+    require_hub_auth(authorization)
     prompt = req.prompt.strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="الرجاء كتابة نص الطلب أو الأمر")
